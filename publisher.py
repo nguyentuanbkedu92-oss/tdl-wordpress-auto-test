@@ -308,12 +308,14 @@ def url_list(value):
     return [u.strip() for u in re.split(r"[\n,]+", str(value or "")) if u.strip()]
 
 
-def markdown_to_html(text, title, images, videos):
+def markdown_to_html(text, title, images, videos, related=None):
     text = re.sub(r"09\d{2}[.\s]?\d{3}[.\s]?\d{3}", HOTLINE, text)
     blocks = []
     for line in [ln.strip() for ln in text.split("\n") if ln.strip()]:
         clean = re.sub(r"^[\s#*\->]+", "", line)
         clean = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", clean)
+        clean = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+                       r'<a href="\2">\1</a>', clean)
         if line.startswith("###"):
             blocks.append(f'<h3 style="color:#1e3a8a;margin-top:24px;font-size:18px">{clean}</h3>')
         elif line.startswith("##"):
@@ -333,12 +335,17 @@ def markdown_to_html(text, title, images, videos):
             blocks.append(f'<div style="text-align:center;margin:20px 0"><iframe width="560" height="315" '
                           f'src="{embed}" title="{alt}" frameborder="0" allowfullscreen '
                           f'style="max-width:100%"></iframe></div>')
+    if related:
+        items = "".join(f'<li><a href="{html_lib.escape(u, quote=True)}">'
+                        f'{html_lib.escape(t)}</a></li>' for t, u in related[:4])
+        blocks.append(f'<h2 style="color:#1e3a8a;margin-top:28px;font-size:22px">'
+                      f'Bài viết liên quan</h2><ul>{items}</ul>')
     blocks.append(f'<p style="text-align:center;font-size:18px"><strong>📞 Hotline tư vấn kỹ thuật '
                   f'và báo giá: {HOTLINE}</strong></p>')
     return "\n".join(blocks)
 
 
-def build_prompt(prompts, site_code, loai, title):
+def build_prompt(prompts, site_code, loai, title, related=None):
     chosen = None
     for p in prompts:
         if str(p.get("Loại") or "").strip() != loai:
@@ -352,9 +359,39 @@ def build_prompt(prompts, site_code, loai, title):
     base = str(chosen.get("Nội dung Prompt") or "") if chosen else (
         "Viết bài chuẩn SEO tiếng Việt, có H2/H3, khoảng 1200-1500 từ, "
         "không bịa thông số, kết bài có kêu gọi liên hệ.")
-    return (f"{base}\n\nTiêu đề bài viết: {title}\n"
+    link_block = ""
+    if related:
+        lines = "\n".join(f"- {t}: {u}" for t, u in related)
+        link_block = ("\n\nLIÊN KẾT NỘI BỘ: chèn 2-3 link vào đúng ngữ cảnh trong thân bài "
+                      "dạng Markdown [cụm từ tự nhiên](URL), anchor đa dạng, không lặp từ khóa, "
+                      "CHỈ dùng các URL thật sau đây, tuyệt đối không tự bịa link:\n" + lines)
+    return (f"{base}{link_block}\n\nTiêu đề bài viết: {title}\n"
             f"Thương hiệu: Thành Đạt LED TDL. Hotline chuẩn duy nhất: {HOTLINE}. "
             f"Chỉ trả nội dung bài viết dạng Markdown (##, ###), không giải thích thêm.")
+
+
+def related_links(sheet, site, title, limit=6):
+    """Tự chọn bài DONE cùng website, gần chủ đề nhất, để chèn link nội bộ."""
+    tab = "Website_" + site["Mã Website"].replace("WS", "")
+    words = {w for w in re.findall(r"[a-zà-ỹ0-9]+", title.lower()) if len(w) > 2}
+    scored = []
+    for row in sheet.rows(tab)[1:]:
+        row = row + [""] * (13 - len(row))
+        for c in COLS.values():
+            t = str(row[c["title"] - 1] or "").strip()
+            status = str(row[c["status"] - 1] or "").strip()
+            link = str(row[c["link"] - 1] or "").strip()
+            if t and t != title and status.upper().startswith("DONE") and link.startswith("http"):
+                overlap = len(words & {w for w in re.findall(r"[a-zà-ỹ0-9]+", t.lower()) if len(w) > 2})
+                scored.append((overlap, t, link))
+    scored.sort(key=lambda x: -x[0])
+    seen, out = set(), []
+    for _, t, link in scored:
+        if link not in seen:
+            seen.add(link); out.append((t, link))
+        if len(out) >= limit:
+            break
+    return out
 
 
 # -------------------------------------------------------------------- Hàng đợi
@@ -492,10 +529,12 @@ def main():
                 link, key_code, model = existing, "-", "đã có trên WP"
                 print(f"  Bài đã tồn tại, không đăng trùng: {link}")
             else:
-                prompt = build_prompt(prompts, code, item["loai"], item["title"])
+                related = related_links(sheet, site, item["title"])
+                prompt = build_prompt(prompts, code, item["loai"], item["title"], related)
                 content, key_code, model = call_ai(sheet, keys, prompt)
                 content_html = markdown_to_html(
-                    content, item["title"], url_list(item["image"]), url_list(item["video"]))
+                    content, item["title"], url_list(item["image"]), url_list(item["video"]),
+                    related)
                 cat = categories.get(code, {}).get(
                     "kien_thuc" if item["loai"] == "Kiến thức" else "tin_tuc", 1)
                 link = wp_publish(site, item["title"], content_html, [int(cat)], slug,
