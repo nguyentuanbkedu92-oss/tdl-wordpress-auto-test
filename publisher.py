@@ -79,11 +79,11 @@ def is_pending(status):
     if not s:
         return True
     if s.startswith("LOI"):
+        if FORCE_RETRY:
+            return True
         m = re.search(r"\((\d+)\)", s)
         if m and int(m.group(1)) >= 3:
             return False  # lỗi 3 lần: để người kiểm tra, không đốt API
-        if FORCE_RETRY:
-            return True
         t = parse_time(s.split(" ", 1)[1] if " " in s else "")
         return t is None or now_vn() - t > timedelta(hours=1)
     if s.startswith("DANG_XU_LY"):
@@ -202,7 +202,7 @@ def call_ai(sheet, keys, prompt):
     """Trả (nội dung, mã key, model). Tự xoay key, ghi quota ngay sau mỗi lần gọi."""
     excluded_rows, excluded_groups = set(), set()
     last_error = ""
-    for attempt in range(3):
+    for attempt in range(5):
         key = choose_key(keys, excluded_rows, excluded_groups)
         if not key:
             raise RuntimeError(f"Hết key khả dụng. Lỗi cuối: {last_error}")
@@ -236,22 +236,33 @@ def call_ai(sheet, keys, prompt):
         last_error = f"HTTP {status} {json.dumps(err_obj, ensure_ascii=False)[:300]}"
         print(f"  ! Key {key.get('Mã Key')} ({provider}/{model}) lỗi: {last_error}")
         excluded_rows.add(key["_row"])
+        if status in (401, 403) and "Nghỉ đến" in key:
+            # Key sai/bị thu hồi: cho nghỉ 60 phút, không thử lại liên tục
+            rest = (now_vn() + timedelta(minutes=60)).strftime("%d/%m/%Y %H:%M")
+            key["Nghỉ đến"] = rest
+            try:
+                sheet.set_cell("API_Keys", key["_row"], 12, rest)
+            except Exception:
+                pass
         if status in (429, 500, 502, 503, 504) or re.search(
                 r"quota|RESOURCE_EXHAUSTED|rate.?limit|overload|UNAVAILABLE", last_error, re.I):
-            excluded_groups.add(group)  # quota tính theo project/nhóm, không đốt key cùng nhóm
-            # Ghi "Nghỉ đến" +15 phút cho cả nhóm để lượt sau cũng tránh, không gọi dồn lại
+            if str(key.get("Nhóm quota") or "").strip():
+                excluded_groups.add(group)  # quota tính theo project/nhóm
+            # Ghi "Nghỉ đến" +15 phút: cả nhóm nếu đã khai Nhóm quota,
+            # chưa khai thì chỉ key này (các key khác có thể khác project)
             rest = (now_vn() + timedelta(minutes=15)).strftime("%d/%m/%Y %H:%M")
+            explicit_group = bool(str(key.get("Nhóm quota") or "").strip())
             for other in keys:
                 og = str(other.get("Nhóm quota") or other.get("Nhà cung cấp") or "").strip()
-                if og == group and "Nghỉ đến" in other:
+                if (og == group if explicit_group else other["_row"] == key["_row"]) and "Nghỉ đến" in other:
                     other["Nghỉ đến"] = rest
                     try:
                         sheet.set_cell("API_Keys", other["_row"], 12, rest)
                     except Exception:
                         pass
-        if attempt < 2:
+        if attempt < 4:
             time.sleep(20 * (attempt + 1))  # chờ 20s, 40s trước khi thử key khác
-    raise RuntimeError(f"AI lỗi sau 3 key: {last_error}")
+    raise RuntimeError(f"AI lỗi sau 5 key: {last_error}")
 
 
 def wp_auth(site):
@@ -448,6 +459,7 @@ def main():
     keys = sheet.dicts("API_Keys")
     prompts = sheet.dicts("Prompt")
     results = []
+    attempted = set()
 
     for n in range(args.limit):
         picked = pick_next(sheet, sites, args.daily_cap, args.site or None)
@@ -455,6 +467,10 @@ def main():
             print("Không còn website nào đến lượt (đủ cap hôm nay hoặc hết bài chờ).")
             break
         site, item = picked
+        if (item["tab"], item["row"], item["loai"]) in attempted:
+            print("Bài này đã thử trong lượt này, dừng để tránh lặp lỗi.")
+            break
+        attempted.add((item["tab"], item["row"], item["loai"]))
         code = site["Mã Website"].strip()
         cols = COLS[item["loai"]]
         stamp = now_vn().strftime("%d/%m/%Y %H:%M")
