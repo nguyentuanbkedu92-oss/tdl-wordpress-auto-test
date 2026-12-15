@@ -6,8 +6,8 @@ name: Auto Content WordPress WS01-WS24
 on:
   schedule:
     - cron: "0 22,23,0-14 * * *"
-      workflow_dispatch:
-      inputs:
+  workflow_dispatch:
+    inputs:
       limit:
         description: "Số bài đăng trong lượt này"
         default: "6"
@@ -21,7 +21,7 @@ on:
         description: "Chạy thử, không đăng thật (true/false)"
         default: "false"
       force_retry:
-    description: "Chạy lại cả bài đã lỗi LOI (true/false)"
+        description: "Chạy lại cả bài đã lỗi LOI (true/false)"
         default: "false"
 # Hàng đợi 1 lượt tại một thời điểm: lượt sau xếp hàng chờ, không chạy chồng.
 concurrency:
@@ -42,13 +42,10 @@ jobs:
         env:
           SHEET_ID: ${{ secrets.SHEET_ID }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID }}
           POSTS_PER_RUN: ${{ inputs.limit || '6' }}
-          DAILY_CAP_PER_SITE: "3"
-          DELAY_SECONDS: "45"
+          SITE_FILTER: ${{ inputs.site }}
           POST_STATUS: ${{ inputs.post_status || 'publish' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: |
           ARGS=""
           if [ -n "${{ inputs.site }}" ]; then ARGS="$ARGS --site ${{ inputs.site }}"; fi
