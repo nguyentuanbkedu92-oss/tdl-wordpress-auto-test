@@ -5,7 +5,7 @@ name: Auto Content WordPress WS01-WS24
 # (24 website x 3 bài). Muốn ít hơn: giảm POSTS_PER_RUN hoặc DAILY_CAP_PER_SITE.
 on:
   schedule:
-    - cron: "0 22,23,0-14 * * *"
+    - cron: "7 22,23,0-14 * * *"
   workflow_dispatch:
     inputs:
       limit:
