@@ -20,8 +20,8 @@ on:
       dry_run:
         description: "Chạy thử, không đăng thật (true/false)"
         default: "false"
-    force_retry:
-    description: "Chạy lại cả bài đã lỗi LOI (true/false)"
+      force_retry:
+            description: "Chạy lại cả bài đã lỗi LOI (true/false)"
         default: "false"
 # Hàng đợi 1 lượt tại một thời điểm: lượt sau xếp hàng chờ, không chạy chồng.
 concurrency:
