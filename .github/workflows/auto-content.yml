@@ -42,7 +42,8 @@ jobs:
         env:
           SHEET_ID: ${{ secrets.SHEET_ID }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-          POSTS_PER_RUN: ${{ inputs.limit || '6' }}
+          POSTS_PER_RUN: ${{ inputs.limit || '12' }}
+          DAILY_CAP_PER_SITE: "8"
           SITE_FILTER: ${{ inputs.site }}
           POST_STATUS: ${{ inputs.post_status || 'publish' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
