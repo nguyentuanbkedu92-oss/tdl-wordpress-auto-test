@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""
+TDL WordPress Publisher v6 — thay n8n bằng GitHub Actions.
+
+Nguyên tắc chống quá tải API:
+- MỘT tiến trình duy nhất, đăng TUẦN TỰ từng bài, giãn cách DELAY_SECONDS giữa
+  hai lần gọi AI. Không còn 24 nhánh cùng đọc bảng API và cùng chọn một key.
+- Quota key được ghi lại NGAY sau mỗi lần gọi AI (trước bài tiếp theo),
+  nên số "Đã dùng hôm nay" luôn đúng, key được chia đều.
+- Khóa dòng (claim) trước khi viết: ghi trạng thái DANG_XU_LY + thời gian.
+  Chạy chồng nhau không đăng trùng; claim quá 2 giờ tự được mở lại.
+- Kiểm tra slug trên WordPress trước khi đăng: đã có bài thì chỉ ghi link,
+  không tạo bài trùng khi retry.
+- Lỗi 429/quota: bỏ cả nhóm key đó trong lượt này, chờ rồi chuyển nhà
+  cung cấp khác; tối đa 3 key cho một bài.
+
+Dữ liệu vẫn nằm trên Google Sheet cũ (Cấu_hình, API_Keys, Prompt,
+Website_01..24) — không phải nhập lại. Xem HUONG-DAN.md.
+"""
+import argparse
+import base64
+import html as html_lib
+import json
+import os
+import re
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+VN = timezone(timedelta(hours=7))
+ENDPOINTS = {
+    "Gemini": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    "Groq": "https://api.groq.com/openai/v1/chat/completions",
+    "OpenRouter": "https://openrouter.ai/api/v1/chat/completions",
+    "DeepSeek": "https://api.deepseek.com/chat/completions",
+}
+DEFAULT_MODELS = {
+    "Gemini": "gemini-3.5-flash-lite",
+    "Groq": "qwen/qwen3.8-27b",
+    "OpenRouter": "",
+    "DeepSeek": "deepseek-flash",
+}
+HOTLINE = "0986.474.671"
+# Cột trong tab Website_XX (1-based): Kiến thức A-F, Tin tức H-M
+COLS = {
+    "Kiến thức": {"title": 1, "video": 2, "image": 3, "status": 4, "link": 5, "time": 6},
+    "Tin tức": {"title": 8, "video": 9, "image": 10, "status": 11, "link": 12, "time": 13},
+}
+CLAIM_STALE_MINUTES = 120
+
+
+def now_vn():
+    return datetime.now(VN)
+
+
+def slugify(text):
+    text = unicodedata.normalize("NFD", str(text)).replace("đ", "d").replace("Đ", "D")
+    text = "".join(c for c in text if unicodedata.category(c) != "Mn").lower()
+    return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:180]
+
+
+def parse_time(s):
+    for fmt in ("%d/%m/%Y %H:%M", "%Y-%m-%d %H:%M", "%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(str(s).strip()[:16], fmt).replace(tzinfo=VN)
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
+def is_pending(status):
+    """Trống = chờ. LOI(...) quá 1 giờ = thử lại. Claim quá 2 giờ = mở lại."""
+    s = str(status or "").strip()
+    if not s:
+        return True
+    if s.startswith("LOI"):
+        m = re.search(r"\((\d+)\)", s)
+        if m and int(m.group(1)) >= 3:
+            return False  # lỗi 3 lần: để người kiểm tra, không đốt API
+        t = parse_time(s.split(" ", 1)[1] if " " in s else "")
+        return t is None or now_vn() - t > timedelta(hours=1)
+    if s.startswith("DANG_XU_LY"):
+        t = parse_time(s.split(" ", 1)[1] if " " in s else "")
+        return t is None or now_vn() - t > timedelta(minutes=CLAIM_STALE_MINUTES)
+    return False
+
+
+def error_count(status):
+    m = re.search(r"LOI\((\d+)\)", str(status or ""))
+    return int(m.group(1)) if m else 0
+
+
+# ---------------------------------------------------------------- Google Sheet
+class Sheet:
+    def __init__(self, sheet_id, service_account_json):
+        import gspread
+        from google.oauth2.service_account import Credentials
+
+        creds = Credentials.from_service_account_info(
+            json.loads(service_account_json),
+            scopes=["https://www.googleapis.com/auth/spreadsheets"],
+        )
+        self.book = gspread.authorize(creds).open_by_key(sheet_id)
+        self._cache = {}
+
+    def rows(self, tab):
+        if tab not in self._cache:
+            self._cache[tab] = self.book.worksheet(tab).get_all_values()
+        return self._cache[tab]
+
+    def dicts(self, tab):
+        values = self.rows(tab)
+        if not values:
+            return []
+        header = [h.strip() for h in values[0]]
+        out = []
+        for i, row in enumerate(values[1:], start=2):
+            row = row + [""] * (len(header) - len(row))
+            d = dict(zip(header, row))
+            d["_row"] = i
+            out.append(d)
+        return out
+
+    def set_cell(self, tab, row, col, value):
+        self.book.worksheet(tab).update_cell(row, col, value)
+        if tab in self._cache and row - 1 < len(self._cache[tab]):
+            r = self._cache[tab][row - 1]
+            while len(r) < col:
+                r.append("")
+            r[col - 1] = value
+
+    def set_cells(self, tab, row, col_values):
+        """col_values: {col: value} — ghi một lần theo dải liên tục nếu có thể."""
+        for col, value in col_values.items():
+            self.set_cell(tab, row, col, value)
+
+    def append_log(self, values):
+        try:
+            ws = self.book.worksheet("LOG_DANG")
+        except Exception:
+            ws = self.book.add_worksheet("LOG_DANG", rows=1000, cols=8)
+            ws.append_row(["Thời gian", "Website", "Loại", "Tiêu đề", "Kết quả", "Link / Lỗi", "Key", "Model"])
+        ws.append_row(values)
+
+
+# ------------------------------------------------------------------- AI + WP
+def http_json(url, payload=None, headers=None, timeout=180):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
+    req.add_header("Content-Type", "application/json")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="ignore")
+        try:
+            return e.code, json.loads(body or "{}")
+        except json.JSONDecodeError:
+            return e.code, {"error": body[:500]}
+
+
+def choose_key(keys, excluded_rows, excluded_groups):
+    usable = []
+    for k in keys:
+        provider = str(k.get("Nhà cung cấp") or "").strip()
+        if provider not in ENDPOINTS:
+            continue
+        if str(k.get("Trạng thái") or "").strip() != "Hoạt động":
+            continue
+        if not str(k.get("API Key") or "").strip():
+            continue
+        used = float(k.get("Đã dùng hôm nay") or 0)
+        limit = float(k.get("Giới hạn (request/ngày)") or 0)
+        if limit and used >= limit:
+            continue
+        group = str(k.get("Nhóm quota") or provider).strip()
+        if k["_row"] in excluded_rows or group in excluded_groups:
+            continue
+        usable.append((used, k))
+    usable.sort(key=lambda x: x[0])
+    return usable[0][1] if usable else None
+
+
+def call_ai(sheet, keys, prompt):
+    """Trả (nội dung, mã key, model). Tự xoay key, ghi quota ngay sau mỗi lần gọi."""
+    excluded_rows, excluded_groups = set(), set()
+    last_error = ""
+    for attempt in range(3):
+        key = choose_key(keys, excluded_rows, excluded_groups)
+        if not key:
+            raise RuntimeError(f"Hết key khả dụng. Lỗi cuối: {last_error}")
+        provider = str(key["Nhà cung cấp"]).strip()
+        model = str(key.get("Model") or "").strip() or DEFAULT_MODELS[provider]
+        group = str(key.get("Nhóm quota") or provider).strip()
+        status, data = http_json(
+            ENDPOINTS[provider],
+            {"model": model, "messages": [{"role": "user", "content": prompt}],
+             "temperature": 0.7, "max_tokens": int(float(key.get("Max tokens") or 8192))},
+            {"Authorization": f"Bearer {str(key['API Key']).strip()}"},
+        )
+        # Ghi quota ngay, kể cả khi lỗi — request đã bị tính.
+        used = int(float(key.get("Đã dùng hôm nay") or 0)) + 1
+        key["Đã dùng hôm nay"] = used
+        try:
+            sheet.set_cell("API_Keys", key["_row"], 6, used)
+        except Exception as e:
+            print(f"  ! Không ghi được quota key {key.get('Mã Key')}: {e}")
+        content = ""
+        try:
+            choice = data["choices"][0]
+            if choice.get("finish_reason") != "length":
+                content = str(choice["message"]["content"]).strip()
+        except (KeyError, IndexError, TypeError):
+            content = ""
+        content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+        if status == 200 and len(content) > 500:
+            return content, str(key.get("Mã Key") or key["_row"]), model
+        last_error = f"HTTP {status} {json.dumps(data.get('error', data), ensure_ascii=False)[:300]}"
+        print(f"  ! Key {key.get('Mã Key')} ({provider}/{model}) lỗi: {last_error}")
+        excluded_rows.add(key["_row"])
+        if status in (429, 500, 502, 503, 504) or re.search(
+                r"quota|RESOURCE_EXHAUSTED|rate.?limit|overload|UNAVAILABLE", last_error, re.I):
+            excluded_groups.add(group)  # quota tính theo project/nhóm, không đốt key cùng nhóm
+        if attempt < 2:
+            time.sleep(20 * (attempt + 1))  # chờ 20s, 40s trước khi thử key khác
+    raise RuntimeError(f"AI lỗi sau 3 key: {last_error}")
+
+
+def wp_auth(site):
+    token = base64.b64encode(
+        f"{site['WordPress Username']}:{site['WordPress App Password']}".encode()).decode()
+    return {"Authorization": f"Basic {token}"}
+
+
+def wp_find_by_slug(site, slug):
+    base = str(site["WordPress URL"]).rstrip("/")
+    url = f"{base}/posts?slug={urllib.parse.quote(slug)}&status=publish,draft,pending,future"
+    status, data = http_json(url, headers=wp_auth(site), timeout=60)
+    if status == 200 and isinstance(data, list) and data:
+        return data[0].get("link", "")
+    return ""
+
+
+def wp_publish(site, title, content_html, category_ids, slug, post_status="publish"):
+    base = str(site["WordPress URL"]).rstrip("/")
+    status, data = http_json(
+        f"{base}/posts",
+        {"title": title, "content": content_html, "status": post_status,
+         "slug": slug, "categories": category_ids},
+        wp_auth(site), timeout=120,
+    )
+    if status in (200, 201) and data.get("link"):
+        return data["link"]
+    raise RuntimeError(f"WordPress HTTP {status}: {json.dumps(data, ensure_ascii=False)[:300]}")
+
+
+# ----------------------------------------------------------------- Nội dung
+def youtube_embed(url):
+    m = re.search(r"(?:v=|youtu\.be/|embed/|shorts/)([A-Za-z0-9_-]{11})", str(url))
+    return f"https://www.youtube.com/embed/{m.group(1)}" if m else None
+
+
+def url_list(value):
+    return [u.strip() for u in re.split(r"[\n,]+", str(value or "")) if u.strip()]
+
+
+def markdown_to_html(text, title, images, videos):
+    text = re.sub(r"09\d{2}[.\s]?\d{3}[.\s]?\d{3}", HOTLINE, text)
+    blocks = []
+    for line in [ln.strip() for ln in text.split("\n") if ln.strip()]:
+        clean = re.sub(r"^[\s#*\->]+", "", line)
+        clean = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", clean)
+        if line.startswith("###"):
+            blocks.append(f'<h3 style="color:#1e3a8a;margin-top:24px;font-size:18px">{clean}</h3>')
+        elif line.startswith("##"):
+            blocks.append(f'<h2 style="color:#1e3a8a;margin-top:28px;font-size:22px">{clean}</h2>')
+        else:
+            blocks.append(f"<p>{clean}</p>")
+    # Chèn 1-2 ảnh trong thân bài, alt/title gắn tiêu đề (chuẩn SEO của Tuấn)
+    alt = html_lib.escape(title, quote=True)
+    for i, img in enumerate(images[:2]):
+        pos = min(len(blocks), 2 + i * 4)
+        blocks.insert(pos, f'<figure style="text-align:center"><img src="{html_lib.escape(img, quote=True)}" '
+                           f'alt="{alt}" title="{alt}" loading="lazy" style="max-width:100%;height:auto"/>'
+                           f"<figcaption>{html_lib.escape(title)}</figcaption></figure>")
+    for v in videos[:1]:
+        embed = youtube_embed(v)
+        if embed:
+            blocks.append(f'<div style="text-align:center;margin:20px 0"><iframe width="560" height="315" '
+                          f'src="{embed}" title="{alt}" frameborder="0" allowfullscreen '
+                          f'style="max-width:100%"></iframe></div>')
+    blocks.append(f'<p style="text-align:center;font-size:18px"><strong>📞 Hotline tư vấn kỹ thuật '
+                  f'và báo giá: {HOTLINE}</strong></p>')
+    return "\n".join(blocks)
+
+
+def build_prompt(prompts, site_code, loai, title):
+    chosen = None
+    for p in prompts:
+        if str(p.get("Loại") or "").strip() != loai:
+            continue
+        applies = str(p.get("Áp dụng Website (để trống = tất cả)") or "").strip()
+        if applies == site_code:
+            chosen = p
+            break
+        if not applies and chosen is None:
+            chosen = p
+    base = str(chosen.get("Nội dung Prompt") or "") if chosen else (
+        "Viết bài chuẩn SEO tiếng Việt, có H2/H3, khoảng 1200-1500 từ, "
+        "không bịa thông số, kết bài có kêu gọi liên hệ.")
+    return (f"{base}\n\nTiêu đề bài viết: {title}\n"
+            f"Thương hiệu: Thành Đạt LED TDL. Hotline chuẩn duy nhất: {HOTLINE}. "
+            f"Chỉ trả nội dung bài viết dạng Markdown (##, ###), không giải thích thêm.")
+
+
+# -------------------------------------------------------------------- Hàng đợi
+def site_queue(sheet, site):
+    """Bài chờ của một website + số bài đã đăng hôm nay."""
+    tab = "Website_" + site["Mã Website"].replace("WS", "")
+    values = sheet.rows(tab)
+    today = now_vn().strftime("%d/%m/%Y")
+    pending, done_today = [], 0
+    for idx, row in enumerate(values[1:], start=2):
+        row = row + [""] * (13 - len(row))
+        for loai, c in COLS.items():
+            title = str(row[c["title"] - 1] or "").strip()
+            if not title:
+                continue
+            status = str(row[c["status"] - 1] or "").strip()
+            when = str(row[c["time"] - 1] or "")
+            if status.upper().startswith("DONE") and today in when:
+                done_today += 1
+            elif is_pending(status):
+                pending.append({"tab": tab, "row": idx, "loai": loai, "title": title,
+                                "video": row[c["video"] - 1], "image": row[c["image"] - 1],
+                                "status": status})
+    return pending, done_today
+
+
+def pick_next(sheet, sites, daily_cap, only_site=None):
+    """Chọn website đến lượt: ít bài hôm nay nhất, còn bài chờ, chưa đủ cap.
+    Trong website: luân phiên Kiến thức/Tin tức theo bài chờ đầu tiên của
+    loại ít chờ hơn không — ưu tiên loại có bài chờ lâu nhất (dòng nhỏ nhất)."""
+    candidates = []
+    for site in sites:
+        code = str(site.get("Mã Website") or "").strip()
+        if not re.fullmatch(r"WS\d+", code):
+            continue
+        if str(site.get("Trạng thái hoạt động") or "").strip() != "Bật":
+            continue
+        if only_site and code != only_site:
+            continue
+        pending, done_today = site_queue(sheet, site)
+        if pending and done_today < daily_cap:
+            candidates.append((done_today, code, site, pending))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    _, code, site, pending = candidates[0]
+    pending.sort(key=lambda p: p["row"])
+    return site, pending[0]
+
+
+def telegram(text):
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "")
+    if not token or not chat:
+        return
+    payload = {"chat_id": chat, "text": text}
+    thread = os.environ.get("TELEGRAM_THREAD_ID", "")
+    if thread:
+        payload["message_thread_id"] = int(thread)
+    try:
+        http_json(f"https://api.telegram.org/bot{token}/sendMessage", payload, timeout=30)
+    except Exception as e:
+        print(f"! Telegram lỗi: {e}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--limit", type=int, default=int(os.environ.get("POSTS_PER_RUN", "6")))
+    ap.add_argument("--daily-cap", type=int, default=int(os.environ.get("DAILY_CAP_PER_SITE", "3")))
+    ap.add_argument("--delay", type=int, default=int(os.environ.get("DELAY_SECONDS", "45")))
+    ap.add_argument("--site", default="")
+    ap.add_argument("--post-status", default=os.environ.get("POST_STATUS", "publish"),
+                    choices=["publish", "draft"])
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    sheet_id = os.environ.get("SHEET_ID", "")
+    sa_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "")
+    if not sheet_id or not sa_json:
+        sys.exit("Thiếu secret SHEET_ID hoặc GOOGLE_SERVICE_ACCOUNT_JSON (xem HUONG-DAN.md)")
+
+    with open(os.path.join(os.path.dirname(__file__), "sites.json"), encoding="utf-8") as f:
+        categories = json.load(f)
+
+    sheet = Sheet(sheet_id, sa_json)
+    sites = sheet.dicts("Cấu_hình")
+    keys = sheet.dicts("API_Keys")
+    prompts = sheet.dicts("Prompt")
+    results = []
+
+    for n in range(args.limit):
+        picked = pick_next(sheet, sites, args.daily_cap, args.site or None)
+        if not picked:
+            print("Không còn website nào đến lượt (đủ cap hôm nay hoặc hết bài chờ).")
+            break
+        site, item = picked
+        code = site["Mã Website"].strip()
+        cols = COLS[item["loai"]]
+        stamp = now_vn().strftime("%d/%m/%Y %H:%M")
+        print(f"[{n+1}/{args.limit}] {code} {site.get('Domain','')} | {item['loai']} | {item['title']}")
+        if args.dry_run:
+            results.append(f"{code}: (dry-run) {item['title']}")
+            break
+        # Khóa dòng trước khi gọi AI
+        sheet.set_cell(item["tab"], item["row"], cols["status"], f"DANG_XU_LY {stamp}")
+        try:
+            slug = slugify(item["title"])
+            existing = wp_find_by_slug(site, slug)
+            if existing:
+                link, key_code, model = existing, "-", "đã có trên WP"
+                print(f"  Bài đã tồn tại, không đăng trùng: {link}")
+            else:
+                prompt = build_prompt(prompts, code, item["loai"], item["title"])
+                content, key_code, model = call_ai(sheet, keys, prompt)
+                content_html = markdown_to_html(
+                    content, item["title"], url_list(item["image"]), url_list(item["video"]))
+                cat = categories.get(code, {}).get(
+                    "kien_thuc" if item["loai"] == "Kiến thức" else "tin_tuc", 1)
+                link = wp_publish(site, item["title"], content_html, [int(cat)], slug,
+                                  args.post_status)
+            sheet.set_cells(item["tab"], item["row"], {
+                cols["status"]: "DONE", cols["link"]: link,
+                cols["time"]: now_vn().strftime("%d/%m/%Y %H:%M")})
+            sheet.append_log([stamp, code, item["loai"], item["title"], "DONE", link, key_code, model])
+            results.append(f"✅ {code} {item['loai']}: {link}")
+            print(f"  ✅ {link} (key {key_code}, {model})")
+        except Exception as e:
+            fails = error_count(item["status"]) + 1
+            sheet.set_cell(item["tab"], item["row"], cols["status"],
+                           f"LOI({fails}) {stamp}")
+            sheet.append_log([stamp, code, item["loai"], item["title"], f"LOI({fails})",
+                              str(e)[:300], "", ""])
+            results.append(f"❌ {code} {item['loai']}: {str(e)[:160]}")
+            print(f"  ❌ {e}")
+        if n + 1 < args.limit:
+            time.sleep(args.delay)  # giãn cách AI — điểm mấu chốt chống quá tải
+
+    if results and not args.dry_run:
+        telegram("📝 Đăng bài WordPress (GitHub) " + now_vn().strftime("%d/%m %H:%M")
+                 + "\n" + "\n".join(results))
+    print("\n".join(results) if results else "Không có bài nào được xử lý.")
+
+
+if __name__ == "__main__":
+    main()
