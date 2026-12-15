@@ -51,6 +51,7 @@ COLS = {
     "Tin tức": {"title": 8, "video": 9, "image": 10, "status": 11, "link": 12, "time": 13},
 }
 CLAIM_STALE_MINUTES = 120
+FORCE_RETRY = False
 
 
 def now_vn():
@@ -81,6 +82,8 @@ def is_pending(status):
         m = re.search(r"\((\d+)\)", s)
         if m and int(m.group(1)) >= 3:
             return False  # lỗi 3 lần: để người kiểm tra, không đốt API
+        if FORCE_RETRY:
+            return True
         t = parse_time(s.split(" ", 1)[1] if " " in s else "")
         return t is None or now_vn() - t > timedelta(hours=1)
     if s.startswith("DANG_XU_LY"):
@@ -156,11 +159,13 @@ def http_json(url, payload=None, headers=None, timeout=180):
         req.add_header(k, v)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read().decode() or "{}")
+            data = json.loads(resp.read().decode() or "{}")
+            return resp.status, data if isinstance(data, (dict, list)) else {"data": data}
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="ignore")
         try:
-            return e.code, json.loads(body or "{}")
+            data = json.loads(body or "{}")
+            return e.code, data if isinstance(data, dict) else {"error": data}
         except json.JSONDecodeError:
             return e.code, {"error": body[:500]}
 
@@ -179,6 +184,12 @@ def choose_key(keys, excluded_rows, excluded_groups):
         limit = float(k.get("Giới hạn (request/ngày)") or 0)
         if limit and used >= limit:
             continue
+        pool = str(k.get("Dùng cho") or "").strip()
+        if pool and pool not in ("Viết bài", "Chung"):
+            continue  # key dành riêng cho sinh tiêu đề thì không dùng viết bài
+        rest_until = parse_time(k.get("Nghỉ đến"))
+        if rest_until and rest_until > now_vn():
+            continue  # nhóm key đang nghỉ sau lỗi 429
         group = str(k.get("Nhóm quota") or provider).strip()
         if k["_row"] in excluded_rows or group in excluded_groups:
             continue
@@ -221,12 +232,23 @@ def call_ai(sheet, keys, prompt):
         content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
         if status == 200 and len(content) > 500:
             return content, str(key.get("Mã Key") or key["_row"]), model
-        last_error = f"HTTP {status} {json.dumps(data.get('error', data), ensure_ascii=False)[:300]}"
+        err_obj = data.get('error', data) if isinstance(data, dict) else data
+        last_error = f"HTTP {status} {json.dumps(err_obj, ensure_ascii=False)[:300]}"
         print(f"  ! Key {key.get('Mã Key')} ({provider}/{model}) lỗi: {last_error}")
         excluded_rows.add(key["_row"])
         if status in (429, 500, 502, 503, 504) or re.search(
                 r"quota|RESOURCE_EXHAUSTED|rate.?limit|overload|UNAVAILABLE", last_error, re.I):
             excluded_groups.add(group)  # quota tính theo project/nhóm, không đốt key cùng nhóm
+            # Ghi "Nghỉ đến" +15 phút cho cả nhóm để lượt sau cũng tránh, không gọi dồn lại
+            rest = (now_vn() + timedelta(minutes=15)).strftime("%d/%m/%Y %H:%M")
+            for other in keys:
+                og = str(other.get("Nhóm quota") or other.get("Nhà cung cấp") or "").strip()
+                if og == group and "Nghỉ đến" in other:
+                    other["Nghỉ đến"] = rest
+                    try:
+                        sheet.set_cell("API_Keys", other["_row"], 12, rest)
+                    except Exception:
+                        pass
         if attempt < 2:
             time.sleep(20 * (attempt + 1))  # chờ 20s, 40s trước khi thử key khác
     raise RuntimeError(f"AI lỗi sau 3 key: {last_error}")
@@ -255,7 +277,7 @@ def wp_publish(site, title, content_html, category_ids, slug, post_status="publi
          "slug": slug, "categories": category_ids},
         wp_auth(site), timeout=120,
     )
-    if status in (200, 201) and data.get("link"):
+    if status in (200, 201) and isinstance(data, dict) and data.get("link"):
         return data["link"]
     raise RuntimeError(f"WordPress HTTP {status}: {json.dumps(data, ensure_ascii=False)[:300]}")
 
@@ -391,7 +413,11 @@ def main():
     ap.add_argument("--post-status", default=os.environ.get("POST_STATUS", "publish"),
                     choices=["publish", "draft"])
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--force-retry", action="store_true",
+                    help="Thử lại ngay cả dòng LOI chưa đủ 1 giờ (chạy tay)")
     args = ap.parse_args()
+    global FORCE_RETRY
+    FORCE_RETRY = args.force_retry
 
     sheet_id = os.environ.get("SHEET_ID", "")
     sa_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "")
@@ -402,6 +428,22 @@ def main():
         categories = json.load(f)
 
     sheet = Sheet(sheet_id, sa_json)
+    # Cài đặt điều khiển ngay trên Sheet tab CONFIG (không cần sửa code):
+    # BAI_MOI_NGAY_MOI_SITE, GIAN_CACH_GIAY, GIO_BAT_DAU, GIO_KET_THUC
+    try:
+        cfg = {str(r[0]).strip(): str(r[1]).strip()
+               for r in sheet.rows("CONFIG") if len(r) > 1 and r[0]}
+    except Exception:
+        cfg = {}
+    if cfg.get("BAI_MOI_NGAY_MOI_SITE", "").isdigit():
+        args.daily_cap = int(cfg["BAI_MOI_NGAY_MOI_SITE"])
+    if cfg.get("GIAN_CACH_GIAY", "").isdigit():
+        args.delay = max(30, int(cfg["GIAN_CACH_GIAY"]))
+    gio_bd = int(cfg["GIO_BAT_DAU"]) if cfg.get("GIO_BAT_DAU", "").isdigit() else 0
+    gio_kt = int(cfg["GIO_KET_THUC"]) if cfg.get("GIO_KET_THUC", "").isdigit() else 24
+    if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and not (gio_bd <= now_vn().hour < gio_kt):
+        print(f"Ngoài khung giờ {gio_bd}h-{gio_kt}h trong CONFIG, bỏ qua lượt này.")
+        return
     sites = sheet.dicts("Cấu_hình")
     keys = sheet.dicts("API_Keys")
     prompts = sheet.dicts("Prompt")
@@ -455,8 +497,11 @@ def main():
             time.sleep(args.delay)  # giãn cách AI — điểm mấu chốt chống quá tải
 
     if results and not args.dry_run:
-        telegram("📝 Đăng bài WordPress (GitHub) " + now_vn().strftime("%d/%m %H:%M")
-                 + "\n" + "\n".join(results))
+        errors = [r for r in results if r.startswith("❌")]
+        report_all = cfg.get("TG_BAO_MOI_LUOT", "0") == "1"
+        if errors or report_all:
+            telegram("📝 Đăng bài WordPress (GitHub) " + now_vn().strftime("%d/%m %H:%M")
+                     + "\n" + "\n".join(results if report_all else errors))
     print("\n".join(results) if results else "Không có bài nào được xử lý.")
 
 
