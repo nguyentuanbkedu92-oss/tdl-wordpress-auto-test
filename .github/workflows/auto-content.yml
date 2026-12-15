@@ -1,0 +1,54 @@
+name: Auto Content WordPress WS01-WS24
+
+# Lịch giờ Việt Nam = UTC+7. Cron của GitHub chạy theo UTC và có thể trễ vài phút.
+# 01:00-12:00 UTC = 08:00-19:00 giờ VN, mỗi giờ 1 lượt x 6 bài = tối đa 72 bài/ngày
+# (24 website x 3 bài). Muốn ít hơn: giảm POSTS_PER_RUN hoặc DAILY_CAP_PER_SITE.
+on:
+  schedule:
+    - cron: "0 1-12 * * *"
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Số bài đăng trong lượt này"
+        default: "6"
+      site:
+        description: "Chỉ đăng 1 website (vd WS06), để trống = tất cả"
+        default: ""
+      post_status:
+        description: "publish hoặc draft (test nên để draft)"
+        default: "publish"
+      dry_run:
+        description: "Chạy thử, không đăng thật (true/false)"
+        default: "false"
+
+# Hàng đợi 1 lượt tại một thời điểm: lượt sau xếp hàng chờ, không chạy chồng.
+concurrency:
+  group: auto-content-wordpress
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Đăng bài tuần tự
+        env:
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID }}
+          POSTS_PER_RUN: ${{ inputs.limit || '6' }}
+          DAILY_CAP_PER_SITE: "3"
+          DELAY_SECONDS: "45"
+          POST_STATUS: ${{ inputs.post_status || 'publish' }}
+        run: |
+          ARGS=""
+          if [ -n "${{ inputs.site }}" ]; then ARGS="$ARGS --site ${{ inputs.site }}"; fi
+          if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
+          python publisher.py $ARGS
