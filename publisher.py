@@ -155,6 +155,8 @@ def http_json(url, payload=None, headers=None, timeout=180):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
     req.add_header("Content-Type", "application/json")
+    # Tránh Cloudflare chặn IP datacenter (403 error 1010 ở Groq)
+    req.add_header("User-Agent", "Mozilla/5.0 (compatible; TDL-WordPress-Publisher/1.0)")
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     try:
@@ -171,6 +173,9 @@ def http_json(url, payload=None, headers=None, timeout=180):
 
 
 def choose_key(keys, excluded_rows, excluded_groups):
+    dedicated = [k for k in keys if str(k.get("Dùng cho") or "").strip() == "Viết bài"]
+    if dedicated:
+        keys = dedicated
     usable = []
     for k in keys:
         provider = str(k.get("Nhà cung cấp") or "").strip()
