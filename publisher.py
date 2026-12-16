@@ -109,10 +109,26 @@ class Sheet:
         )
         self.book = gspread.authorize(creds).open_by_key(sheet_id)
         self._cache = {}
+        self._ws = {}
+
+    def worksheet(self, tab):
+        if tab not in self._ws:
+            self._ws[tab] = self.book.worksheet(tab)
+        return self._ws[tab]
+
+    def prefetch(self, tabs):
+        """Đọc nhiều tab trong MỘT request, tránh quota đọc/phút của Sheets API."""
+        todo = [t for t in tabs if t not in self._cache]
+        if not todo:
+            return
+        ranges = [f"'{t}'" for t in todo]
+        resp = self.book.values_batch_get(ranges)
+        for tab, vr in zip(todo, resp.get("valueRanges", [])):
+            self._cache[tab] = vr.get("values", [])
 
     def rows(self, tab):
         if tab not in self._cache:
-            self._cache[tab] = self.book.worksheet(tab).get_all_values()
+            self._cache[tab] = self.worksheet(tab).get_all_values()
         return self._cache[tab]
 
     def dicts(self, tab):
@@ -129,7 +145,7 @@ class Sheet:
         return out
 
     def set_cell(self, tab, row, col, value):
-        self.book.worksheet(tab).update_cell(row, col, value)
+        self.worksheet(tab).update_cell(row, col, value)
         if tab in self._cache and row - 1 < len(self._cache[tab]):
             r = self._cache[tab][row - 1]
             while len(r) < col:
@@ -143,7 +159,7 @@ class Sheet:
 
     def append_log(self, values):
         try:
-            ws = self.book.worksheet("LOG_DANG")
+            ws = self.worksheet("LOG_DANG")
         except Exception:
             ws = self.book.add_worksheet("LOG_DANG", rows=1000, cols=8)
             ws.append_row(["Thời gian", "Website", "Loại", "Tiêu đề", "Kết quả", "Link / Lỗi", "Key", "Model"])
@@ -481,6 +497,8 @@ def main():
         categories = json.load(f)
 
     sheet = Sheet(sheet_id, sa_json)
+    sheet.prefetch(["CONFIG", "Cấu_hình", "API_Keys", "Prompt"] +
+                   [f"Website_{i:02d}" for i in range(1, 25)])
     # Cài đặt điều khiển ngay trên Sheet tab CONFIG (không cần sửa code):
     # BAI_MOI_NGAY_MOI_SITE, GIAN_CACH_GIAY, GIO_BAT_DAU, GIO_KET_THUC
     try:
