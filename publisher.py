@@ -457,7 +457,7 @@ def pick_next(sheet, sites, daily_cap, only_site=None):
     candidates.sort(key=lambda x: (x[0], x[1]))
     _, code, site, pending, done_by_loai = candidates[0]
     # Đăng so le Kiến thức/Tin tức: ưu tiên loại đã đăng ít hơn hôm nay (mục tiêu 4+4)
-    pending.sort(key=lambda p: (done_by_loai.get(p["loai"], 0), p["row"]))
+    pending.sort(key=lambda p: (done_by_loai.get(p["loai"], 0), 0 if p["loai"] == "Kiến thức" else 1, p["row"]))
     return site, pending[0]
 
 
