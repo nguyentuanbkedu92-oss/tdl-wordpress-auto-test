@@ -417,6 +417,7 @@ def site_queue(sheet, site):
     values = sheet.rows(tab)
     today = now_vn().strftime("%d/%m/%Y")
     pending, done_today = [], 0
+    done_by_loai = {"Kiến thức": 0, "Tin tức": 0}
     for idx, row in enumerate(values[1:], start=2):
         row = row + [""] * (13 - len(row))
         for loai, c in COLS.items():
@@ -427,11 +428,12 @@ def site_queue(sheet, site):
             when = str(row[c["time"] - 1] or "")
             if status.upper().startswith("DONE") and today in when:
                 done_today += 1
+                done_by_loai[loai] += 1
             elif is_pending(status):
                 pending.append({"tab": tab, "row": idx, "loai": loai, "title": title,
                                 "video": row[c["video"] - 1], "image": row[c["image"] - 1],
                                 "status": status})
-    return pending, done_today
+    return pending, done_today, done_by_loai
 
 
 def pick_next(sheet, sites, daily_cap, only_site=None):
@@ -447,14 +449,15 @@ def pick_next(sheet, sites, daily_cap, only_site=None):
             continue
         if only_site and code != only_site:
             continue
-        pending, done_today = site_queue(sheet, site)
+        pending, done_today, done_by_loai = site_queue(sheet, site)
         if pending and done_today < daily_cap:
-            candidates.append((done_today, code, site, pending))
+            candidates.append((done_today, code, site, pending, done_by_loai))
     if not candidates:
         return None
     candidates.sort(key=lambda x: (x[0], x[1]))
-    _, code, site, pending = candidates[0]
-    pending.sort(key=lambda p: p["row"])
+    _, code, site, pending, done_by_loai = candidates[0]
+    # Đăng so le Kiến thức/Tin tức: ưu tiên loại đã đăng ít hơn hôm nay (mục tiêu 4+4)
+    pending.sort(key=lambda p: (done_by_loai.get(p["loai"], 0), p["row"]))
     return site, pending[0]
 
 
