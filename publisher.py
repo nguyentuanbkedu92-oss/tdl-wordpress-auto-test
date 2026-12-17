@@ -215,7 +215,7 @@ def http_json(url, payload=None, headers=None, timeout=180):
 def choose_key(keys, excluded_rows, excluded_groups):
     # Pool xoay vòng: mọi key Hoạt động đều vào pool, không phụ thuộc cột Dùng cho trống hay đã gán.
     keys = list(keys)
-        pass
+      
     usable = []
     for k in keys:
         provider = str(k.get("Nhà cung cấp") or "").strip()
