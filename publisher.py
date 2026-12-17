@@ -54,6 +54,30 @@ CLAIM_STALE_MINUTES = 120
 FORCE_RETRY = False
 
 
+class AiUnavailable(RuntimeError):
+    pass
+
+
+class SiteNetworkError(RuntimeError):
+    pass
+
+
+def is_network_error(e):
+    t = str(e).lower()
+    return any(s in t for s in ("network is unreachable", "name or service not known", "temporary failure in name resolution", "connection refused", "connection reset", "timed out", "timeout", "urlopen error", "errno 101", "errno 110", "errno 111", "eof occurred"))
+
+
+def retry_after_minutes(e, default=15):
+    t = str(e).lower()
+    m = re.search(r"try again in (?:(\d+)m)?([0-9.]+)s", t)
+    if m:
+        return max(1, int((int(m.group(1) or 0) * 60 + float(m.group(2)) + 59) // 60))
+    m = re.search(r"retry in ([0-9.]+)s", t)
+    if m:
+        return max(1, int((float(m.group(1)) + 59) // 60))
+    return default
+
+
 def now_vn():
     return datetime.now(VN)
 
@@ -189,9 +213,9 @@ def http_json(url, payload=None, headers=None, timeout=180):
 
 
 def choose_key(keys, excluded_rows, excluded_groups):
-    dedicated = [k for k in keys if str(k.get("Dùng cho") or "").strip() == "Viết bài"]
-    if dedicated:
-        keys = dedicated
+    # Pool xoay vòng: mọi key Hoạt động đều vào pool, không phụ thuộc cột Dùng cho trống hay đã gán.
+    keys = list(keys)
+        pass
     usable = []
     for k in keys:
         provider = str(k.get("Nhà cung cấp") or "").strip()
@@ -205,13 +229,16 @@ def choose_key(keys, excluded_rows, excluded_groups):
         limit = float(k.get("Giới hạn (request/ngày)") or 0)
         if limit and used >= limit:
             continue
-        pool = str(k.get("Dùng cho") or "").strip()
+        pool = ""  # không lọc theo Dùng cho
         if pool and pool not in ("Viết bài", "Chung"):
             continue  # key dành riêng cho sinh tiêu đề thì không dùng viết bài
         rest_until = parse_time(k.get("Nghỉ đến"))
         if rest_until and rest_until > now_vn():
             continue  # nhóm key đang nghỉ sau lỗi 429
-        group = str(k.get("Nhóm quota") or provider).strip()
+        model0 = str(k.get("Model") or "").strip() or ("gemini-3.5-flash-lite" if provider == "Gemini" else "")
+        k["Model"] = model0
+        group = str(k.get("Nhóm quota") or "").strip() or f"{provider.lower()}_{k.get('Mã Key', '')}_{model0}"
+        k["_group"] = group
         if k["_row"] in excluded_rows or group in excluded_groups:
             continue
         usable.append((used, k))
@@ -223,19 +250,25 @@ def call_ai(sheet, keys, prompt):
     """Trả (nội dung, mã key, model). Tự xoay key, ghi quota ngay sau mỗi lần gọi."""
     excluded_rows, excluded_groups = set(), set()
     last_error = ""
-    for attempt in range(5):
+    for attempt in range(max(5, len(keys))):  # thử toàn bộ pool Hoạt động, Gemini/Groq fallback lẫn nhau
         key = choose_key(keys, excluded_rows, excluded_groups)
         if not key:
-            raise RuntimeError(f"Hết key khả dụng. Lỗi cuối: {last_error}")
+            raise AiUnavailable(f"Hết key khả dụng. Lỗi cuối: {last_error}")
         provider = str(key["Nhà cung cấp"]).strip()
         model = str(key.get("Model") or "").strip() or DEFAULT_MODELS[provider]
-        group = str(key.get("Nhóm quota") or provider).strip()
-        status, data = http_json(
+        group = str(key.get("_group") or key.get("Nhóm quota") or f"{provider.lower()}_{key.get('Mã Key', '')}_{model}").strip()
+        try:
+            status, data = http_json(
             ENDPOINTS[provider],
             {"model": model, "messages": [{"role": "user", "content": prompt}],
              "temperature": 0.7, "max_tokens": int(float(key.get("Max tokens") or 8192))},
             {"Authorization": f"Bearer {str(key['API Key']).strip()}"},
         )
+        except Exception as e:  # mạng tới nhà cung cấp lỗi: nghỉ key này trong lượt, chuyển key/provider khác
+            last_error = str(e)
+            excluded_rows.add(key["_row"])
+            print(f"  ! Key {key.get('Mã Key')} ({provider}/{model}) lỗi mạng: {last_error}")
+            continue
         # Ghi quota ngay, kể cả khi lỗi — request đã bị tính.
         used = int(float(key.get("Đã dùng hôm nay") or 0)) + 1
         key["Đã dùng hôm nay"] = used
@@ -265,25 +298,32 @@ def call_ai(sheet, keys, prompt):
                 sheet.set_cell("API_Keys", key["_row"], 12, rest)
             except Exception:
                 pass
-        if status in (429, 500, 502, 503, 504) or re.search(
+        if status == 429 or re.search(
                 r"quota|RESOURCE_EXHAUSTED|rate.?limit|overload|UNAVAILABLE", last_error, re.I):
             if str(key.get("Nhóm quota") or "").strip():
                 excluded_groups.add(group)  # quota tính theo project/nhóm
             # Ghi "Nghỉ đến" +15 phút: cả nhóm nếu đã khai Nhóm quota,
             # chưa khai thì chỉ key này (các key khác có thể khác project)
-            rest = (now_vn() + timedelta(minutes=15)).strftime("%d/%m/%Y %H:%M")
+            rest = (now_vn() + timedelta(minutes=retry_after_minutes(last_error, 15))).strftime("%d/%m/%Y %H:%M")  # nghỉ đúng key/model/org theo retry-after
             explicit_group = bool(str(key.get("Nhóm quota") or "").strip())
             for other in keys:
-                og = str(other.get("Nhóm quota") or other.get("Nhà cung cấp") or "").strip()
+                og = str(other.get("_group") or other.get("Nhóm quota") or "").strip()
                 if (og == group if explicit_group else other["_row"] == key["_row"]) and "Nghỉ đến" in other:
                     other["Nghỉ đến"] = rest
                     try:
                         sheet.set_cell("API_Keys", other["_row"], 12, rest)
                     except Exception:
                         pass
-        if attempt < 4:
-            time.sleep(20 * (attempt + 1))  # chờ 20s, 40s trước khi thử key khác
-    raise RuntimeError(f"AI lỗi sau 5 key: {last_error}")
+        elif status in (500, 502, 503, 504):  # lỗi nhà cung cấp: chỉ nghỉ key này 5 phút, không nghỉ cả nhóm
+            rest = (now_vn() + timedelta(minutes=5)).strftime("%d/%m/%Y %H:%M")
+            key["Nghỉ đến"] = rest
+            try:
+                sheet.set_cell("API_Keys", key["_row"], 12, rest)
+            except Exception:
+                pass
+        if attempt < 999:
+            time.sleep(1 if status == 429 else 3)  # 429 chuyển key kế ngay, không chờ dài
+    raise AiUnavailable(f"AI lỗi sau khi thử hết pool key khả dụng: {last_error}")
 
 
 def wp_auth(site):
@@ -436,7 +476,7 @@ def site_queue(sheet, site):
     return pending, done_today, done_by_loai
 
 
-def pick_next(sheet, sites, daily_cap, only_site=None):
+def pick_next(sheet, sites, daily_cap, only_site=None, excluded_sites=None, attempted=None):
     """Chọn website đến lượt: ít bài hôm nay nhất, còn bài chờ, chưa đủ cap.
     Trong website: luân phiên Kiến thức/Tin tức theo bài chờ đầu tiên của
     loại ít chờ hơn không — ưu tiên loại có bài chờ lâu nhất (dòng nhỏ nhất)."""
@@ -447,9 +487,10 @@ def pick_next(sheet, sites, daily_cap, only_site=None):
             continue
         if str(site.get("Trạng thái hoạt động") or "").strip() != "Bật":
             continue
-        if only_site and code != only_site:
+        if (only_site and code != only_site) or code in (excluded_sites or set()):  # site lỗi mạng nghỉ hết lượt này
             continue
         pending, done_today, done_by_loai = site_queue(sheet, site)
+        pending = [p for p in pending if (p["tab"], p["row"], p["loai"]) not in (attempted or set())]
         if pending and done_today < daily_cap:
             candidates.append((done_today, code, site, pending, done_by_loai))
     if not candidates:
@@ -476,6 +517,55 @@ def telegram(text):
         print(f"! Telegram lỗi: {e}")
 
 
+def test_keys(sheet, keys):
+    """Test từng key đã đặt, gán Model/Nhóm/Dùng cho và cập nhật trạng thái. Không in key."""
+    stamp = now_vn().strftime("%d/%m/%Y %H:%M")
+    ok = 0
+    for key in keys:
+        provider = str(key.get("Nhà cung cấp") or "").strip()
+        code = str(key.get("Mã Key") or "").strip()
+        model = "gemini-3.5-flash-lite" if provider == "Gemini" else (str(key.get("Model") or "").strip() or DEFAULT_MODELS.get(provider, ""))
+        group = str(key.get("Nhóm quota") or "").strip() or f"{provider.lower()}_{code}_{model}"
+        for col, val in ((9, model), (10, group), (11, "Viết bài")):
+            try:
+                sheet.set_cell("API_Keys", key["_row"], col, val)
+            except Exception:
+                pass
+        status, data, err = 0, {}, ""
+        try:
+            if provider not in ENDPOINTS or not model or not str(key.get("API Key") or "").strip():
+                raise RuntimeError("thiếu provider/model/key")
+            status, data = http_json(ENDPOINTS[provider], {"model": model, "messages": [{"role": "user", "content": "Trả lời đúng một từ: OK"}], "max_tokens": 8, "temperature": 0}, {"Authorization": f"Bearer {str(key.get('API Key')).strip()}"})
+        except Exception as e:
+            err = str(e)
+        if status == 200:
+            ok += 1
+            new_status, rest = "Hoạt động", ""
+            note = f"Test {stamp} OK {provider}/{model}"
+        elif status == 429:
+            new_status = "Hết quota"
+            rest = (now_vn() + timedelta(minutes=retry_after_minutes(str(data), 15))).strftime("%d/%m/%Y %H:%M")
+            note = f"Test {stamp} 429 {provider}/{model} nghỉ đến {rest}"
+        elif status in (401, 403):
+            new_status = "Lỗi"
+            rest = (now_vn() + timedelta(minutes=60)).strftime("%d/%m/%Y %H:%M")
+            note = f"Test {stamp} HTTP {status} {provider}/{model} nghỉ đến {rest}"
+        else:
+            new_status = "Lỗi"
+            rest = (now_vn() + timedelta(minutes=15)).strftime("%d/%m/%Y %H:%M")
+            note = f"Test {stamp} HTTP {status} {provider}/{model} {err or str(data)[:160]}"
+        key["Trạng thái"], key["Nghỉ đến"], key["Model"], key["_group"] = new_status, rest, model, group
+        for col, val in ((7, new_status), (8, note[:300]), (12, rest)):
+            try:
+                sheet.set_cell("API_Keys", key["_row"], col, val)
+            except Exception:
+                pass
+        print(f"TEST {code} {provider}/{model} -> {new_status} HTTP {status}" + (f" nghỉ đến {rest}" if rest else ""))
+        time.sleep(1)
+    print(f"Test xong {len(keys)} key: {ok} Hoạt động, {len(keys) - ok} nghỉ/lỗi.")
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=int(os.environ.get("POSTS_PER_RUN", "6")))
@@ -485,6 +575,7 @@ def main():
     ap.add_argument("--post-status", default=os.environ.get("POST_STATUS", "publish"),
                     choices=["publish", "draft"])
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--test-keys", action="store_true", help="test từng key trong API_Keys, cập nhật trạng thái, không đăng bài")
     ap.add_argument("--force-retry", action="store_true",
                     help="Thử lại ngay cả dòng LOI chưa đủ 1 giờ (chạy tay)")
     args = ap.parse_args()
@@ -520,12 +611,20 @@ def main():
         return
     sites = sheet.dicts("Cấu_hình")
     keys = sheet.dicts("API_Keys")
+    if args.test_keys:
+        test_keys(sheet, keys)
+        return
     prompts = sheet.dicts("Prompt")
     results = []
     attempted = set()
+    excluded_sites = set()  # site lỗi mạng nghỉ hết lượt, chuyển site khác bù slot
+    done_count = 0
+    attempts = 0
 
-    for n in range(args.limit):
-        picked = pick_next(sheet, sites, args.daily_cap, args.site or None)
+    while done_count < args.limit and attempts < max(args.limit * 4, args.limit + 12):  # bù đủ DONE trong cùng lượt
+        attempts += 1
+        n = done_count
+        picked = pick_next(sheet, sites, args.daily_cap, args.site or None, excluded_sites=excluded_sites, attempted=attempted)
         if not picked:
             print("Không còn website nào đến lượt (đủ cap hôm nay hoặc hết bài chờ).")
             break
@@ -566,7 +665,18 @@ def main():
             sheet.append_log([stamp, code, item["loai"], item["title"], "DONE", link, key_code, model])
             results.append(f"✅ {code} {item['loai']}: {link}")
             print(f"  ✅ {link} (key {key_code}, {model})")
+            done_count += 1
         except Exception as e:
+            if isinstance(e, AiUnavailable) or is_network_error(e):  # lỗi tạm thời: không nhân LOI
+                if is_network_error(e) and not isinstance(e, AiUnavailable):
+                    excluded_sites.add(code)  # nghỉ site này hết lượt
+                sheet.set_cell(item["tab"], item["row"], cols["status"], item["status"])
+                sheet.append_log([stamp, code, item["loai"], item["title"], "NGHI_SITE" if code in excluded_sites else "NGHI_AI", str(e)[:300], "", ""])
+                results.append(f"⏸ {code} {item['loai']}: {str(e)[:160]}")
+                print(f"  ⏸ {e} — không tăng LOI, chuyển site khác bù slot DONE")
+                if isinstance(e, AiUnavailable):
+                    break  # hết key khả dụng: dừng lượt, không LOI hàng loạt
+                continue
             fails = error_count(item["status"]) + 1
             sheet.set_cell(item["tab"], item["row"], cols["status"],
                            f"LOI({fails}) {stamp}")
@@ -574,7 +684,7 @@ def main():
                               str(e)[:300], "", ""])
             results.append(f"❌ {code} {item['loai']}: {str(e)[:160]}")
             print(f"  ❌ {e}")
-        if n + 1 < args.limit:
+        if done_count < args.limit:
             time.sleep(args.delay)  # giãn cách AI — điểm mấu chốt chống quá tải
 
     if results and not args.dry_run:
