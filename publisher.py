@@ -221,7 +221,7 @@ def choose_key(keys, excluded_rows, excluded_groups):
         provider = str(k.get("Nhà cung cấp") or "").strip()
         if provider not in ENDPOINTS:
             continue
-        if str(k.get("Trạng thái") or "").strip() != "Hoạt động":
+        if str(k.get("Trạng thái") or "").strip() not in ("Hoạt động", "Hết quota"):  # hết quota chỉ nghỉ tới Nghỉ đến, sau đó tự quay lại pool xoay hết mọi key:
             continue
         if not str(k.get("API Key") or "").strip():
             continue
@@ -617,6 +617,8 @@ def main():
         return
     prompts = sheet.dicts("Prompt")
     results = []
+    pool = [str(k.get("Mã Key")) for k in keys if str(k.get("Trạng thái") or "").strip() in ("Hoạt động", "Hết quota") and not (parse_time(k.get("Nghỉ đến")) and parse_time(k.get("Nghỉ đến")) > now_vn())]
+    print(f"Pool xoay vòng {len(pool)}/{len(keys)} key khả dụng: {', '.join(pool)}")
     attempted = set()
     excluded_sites = set()  # site lỗi mạng nghỉ hết lượt, chuyển site khác bù slot
     done_count = 0
