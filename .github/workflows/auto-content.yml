@@ -20,6 +20,9 @@ on:
       dry_run:
         description: "Chạy thử, không đăng thật (true/false)"
         default: "false"
+      test_keys:
+        description: "Test từng key API_Keys, cập nhật trạng thái, không đăng bài (true/false)"
+        default: "false"
       force_retry:
         description: "Chạy lại cả bài đã lỗi LOI (true/false)"
         default: "false"
@@ -38,6 +41,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      - run: python -m py_compile publisher.py
       - name: Đăng bài tuần tự
         env:
           SHEET_ID: ${{ secrets.SHEET_ID }}
@@ -52,4 +56,5 @@ jobs:
           if [ -n "${{ inputs.site }}" ]; then ARGS="$ARGS --site ${{ inputs.site }}"; fi
           if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
           if [ "${{ inputs.force_retry }}" = "true" ]; then ARGS="$ARGS --force-retry"; fi
+          if [ "${{ inputs.test_keys }}" = "true" ]; then ARGS="$ARGS --test-keys"; fi
           python publisher.py $ARGS
