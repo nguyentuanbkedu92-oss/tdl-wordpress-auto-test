@@ -241,9 +241,9 @@ def choose_key(keys, excluded_rows, excluded_groups):
         k["_group"] = group
         if k["_row"] in excluded_rows or group in excluded_groups:
             continue
-        usable.append((used, k))
-    usable.sort(key=lambda x: x[0])
-    return usable[0][1] if usable else None
+        usable.append((used, int(k.get("_seq") or 0), k["_row"], k))  # đều theo lượt dùng hôm nay, lâu chưa dùng trước, tránh dồn một key
+    usable.sort(key=lambda x: (x[0], x[1], x[2]))
+    return usable[0][3] if usable else None
 
 
 def call_ai(sheet, keys, prompt):
@@ -256,6 +256,7 @@ def call_ai(sheet, keys, prompt):
             raise AiUnavailable(f"Hết key khả dụng. Lỗi cuối: {last_error}")
         provider = str(key["Nhà cung cấp"]).strip()
         model = str(key.get("Model") or "").strip() or DEFAULT_MODELS[provider]
+        key["_seq"] = max([int(k.get("_seq") or 0) for k in keys], default=0) + 1  # key vừa dùng xuống cuối hàng đợi
         group = str(key.get("_group") or key.get("Nhóm quota") or f"{provider.lower()}_{key.get('Mã Key', '')}_{model}").strip()
         try:
             status, data = http_json(
@@ -492,11 +493,11 @@ def pick_next(sheet, sites, daily_cap, only_site=None, excluded_sites=None, atte
         pending, done_today, done_by_loai = site_queue(sheet, site)
         pending = [p for p in pending if (p["tab"], p["row"], p["loai"]) not in (attempted or set())]
         if pending and done_today < daily_cap:
-            candidates.append((done_today, code, site, pending, done_by_loai))
+            candidates.append((done_today, sum(1 for a in (attempted or set()) if a[0] == pending[0]["tab"]), code, site, pending, done_by_loai))  # tránh dồn một site trong cùng lượt
     if not candidates:
         return None
-    candidates.sort(key=lambda x: (x[0], x[1]))
-    _, code, site, pending, done_by_loai = candidates[0]
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+    _, _, code, site, pending, done_by_loai = candidates[0]
     # Đăng so le Kiến thức/Tin tức: ưu tiên loại đã đăng ít hơn hôm nay (mục tiêu 4+4)
     pending.sort(key=lambda p: (done_by_loai.get(p["loai"], 0), 0 if p["loai"] == "Kiến thức" else 1, p["row"]))
     return site, pending[0]
